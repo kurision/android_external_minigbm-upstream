@@ -13,6 +13,7 @@
 #include <inttypes.h>
 #include <msm_drm.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -35,6 +36,11 @@
 #define PLANE_SIZE_ALIGN 4096
 
 #define MSM_UBWC_TILING 1
+
+struct msm_driver {
+	bool is_a506;
+	bool supports_a506_ubwc;
+};
 
 static const uint32_t render_target_formats[] = { DRM_FORMAT_ABGR8888,	   DRM_FORMAT_ARGB8888,
 						  DRM_FORMAT_RGB565,	   DRM_FORMAT_XBGR8888,
@@ -234,8 +240,69 @@ static bool should_avoid_ubwc(void)
 	return false;
 }
 
+static bool msm_param_is(struct driver *drv, uint32_t param_id, uint64_t value)
+{
+	struct drm_msm_param param = {
+		.pipe = MSM_PIPE_3D0,
+		.param = param_id,
+	};
+	return !drmIoctl(drv->fd, DRM_IOCTL_MSM_GET_PARAM, &param) && param.value == value;
+}
+
+#ifdef __ANDROID__
+#ifndef MSM_PARAM_HIGHEST_BANK_BIT
+#define MSM_PARAM_HIGHEST_BANK_BIT 0x10
+#endif
+#ifndef MSM_PARAM_UBWC_SWIZZLE
+#define MSM_PARAM_UBWC_SWIZZLE 0x12
+#endif
+#ifndef MSM_PARAM_MACROTILE_MODE
+#define MSM_PARAM_MACROTILE_MODE 0x13
+#endif
+
+static bool msm_has_a506_ubwc_layout(struct driver *drv)
+{
+	/* Match Freedreno's UBWC 1.0 layout: all swizzles, four-channel macrotiles. */
+	return msm_param_is(drv, MSM_PARAM_HIGHEST_BANK_BIT, 14) &&
+	       msm_param_is(drv, MSM_PARAM_UBWC_SWIZZLE, 0x7) &&
+	       msm_param_is(drv, MSM_PARAM_MACROTILE_MODE, 0);
+}
+#endif
+
+static bool msm_can_allocate_a506_ubwc(const struct bo *bo)
+{
+	static const uint64_t gpu_flags = BO_USE_RENDERING | BO_USE_TEXTURE;
+	const struct msm_driver *msm = bo->drv->priv;
+	const uint64_t usage = bo->meta.use_flags;
+	const uint32_t width = bo->meta.width, height = bo->meta.height;
+
+	if (!msm->supports_a506_ubwc || bo->meta.format != DRM_FORMAT_ABGR8888 ||
+	    (usage & gpu_flags) != gpu_flags || (usage & ~(gpu_flags | BO_USE_SCANOUT)) ||
+	    !width || !height || width > 16384 || height > 16384)
+		return false;
+
+	/* The A5xx texture descriptor's ARRAY_PITCH is limited to 26 bits. */
+	uint64_t color_size = (uint64_t)ALIGN(width, 64) * 4 * ALIGN(height, 16);
+	return ALIGN(color_size, PLANE_SIZE_ALIGN) + get_ubwc_meta_size(width, height, 16, 4) <
+	       (1ull << 26);
+}
+
 static int msm_init(struct driver *drv)
 {
+	struct msm_driver *msm = calloc(1, sizeof(*msm));
+	if (!msm)
+		return -ENOMEM;
+	drv->priv = msm;
+
+	msm->is_a506 = msm_param_is(drv, MSM_PARAM_GPU_ID, 506);
+#ifdef __ANDROID__
+	/* The Android MSM quirk disables the generic pre-A6xx UBWC path.
+	 * Keep that policy for everything outside this qualified allocation path.
+	 */
+	msm->supports_a506_ubwc =
+	    drv->compression && msm->is_a506 && msm_has_a506_ubwc_layout(drv);
+#endif
+
 	struct format_metadata metadata;
 	uint64_t render_use_flags = BO_USE_RENDER_MASK | BO_USE_SCANOUT;
 	uint64_t texture_use_flags = BO_USE_TEXTURE_MASK | BO_USE_HW_VIDEO_DECODER;
@@ -288,7 +355,7 @@ static int msm_init(struct driver *drv)
 
 	drv_modify_linear_combinations(drv);
 
-	if (should_avoid_ubwc() || !drv->compression)
+	if (msm->is_a506 || should_avoid_ubwc() || !drv->compression)
 		return 0;
 
 	metadata.tiling = MSM_UBWC_TILING;
@@ -366,6 +433,11 @@ static int msm_bo_flush(struct bo *bo, struct mapping *mapping)
 	return msm_cache_op(mapping);
 }
 
+static void msm_close(struct driver *drv)
+{
+	free(drv->priv);
+}
+
 static int msm_bo_create_for_modifier(struct bo *bo, uint32_t width, uint32_t height,
 				      uint32_t format, const uint64_t modifier)
 {
@@ -394,11 +466,22 @@ static int msm_bo_create_for_modifier(struct bo *bo, uint32_t width, uint32_t he
 static int msm_bo_create_with_modifiers(struct bo *bo, uint32_t width, uint32_t height,
 					uint32_t format, const uint64_t *modifiers, uint32_t count)
 {
+	const struct msm_driver *msm = bo->drv->priv;
+	if (msm->is_a506) {
+		/* This entry point has no usage flags for the qualified A506 path. */
+		if (drv_has_modifier(modifiers, count, DRM_FORMAT_MOD_LINEAR))
+			return msm_bo_create_for_modifier(bo, width, height, format,
+							 DRM_FORMAT_MOD_LINEAR);
+
+		drv_loge("No supported requested MSM modifier for format %u\n", format);
+		errno = EINVAL;
+		return -EINVAL;
+	}
+
 	static const uint64_t modifier_order[] = {
 		DRM_FORMAT_MOD_QCOM_COMPRESSED,
 		DRM_FORMAT_MOD_LINEAR,
 	};
-
 	uint64_t modifier =
 	    drv_pick_modifier(modifiers, count, modifier_order, ARRAY_SIZE(modifier_order));
 
@@ -408,7 +491,6 @@ static int msm_bo_create_with_modifiers(struct bo *bo, uint32_t width, uint32_t 
 	return msm_bo_create_for_modifier(bo, width, height, format, modifier);
 }
 
-/* msm_bo_create will create linear buffers for now */
 static int msm_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
 			 uint64_t flags)
 {
@@ -419,7 +501,9 @@ static int msm_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_
 		return -EINVAL;
 	}
 
-	return msm_bo_create_for_modifier(bo, width, height, format, combo->metadata.modifier);
+	uint64_t modifier = msm_can_allocate_a506_ubwc(bo) ? DRM_FORMAT_MOD_QCOM_COMPRESSED :
+							   combo->metadata.modifier;
+	return msm_bo_create_for_modifier(bo, width, height, format, modifier);
 }
 
 static void *msm_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
@@ -445,6 +529,7 @@ static void *msm_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
 const struct backend backend_msm = {
 	.name = "msm",
 	.init = msm_init,
+	.close = msm_close,
 	.bo_create = msm_bo_create,
 	.bo_create_with_modifiers = msm_bo_create_with_modifiers,
 	.bo_destroy = drv_gem_bo_destroy,
